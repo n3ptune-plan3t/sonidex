@@ -205,6 +205,29 @@ jobs:
           name: ${{ matrix.target }}
           path: ${{ matrix.target }}
 
+  build-qt:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Install Qt6 Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ qt6-base-dev
+
+      - name: Build Qt6 Desktop Streamer
+        run: |
+          cmake -S desktop-qt -B desktop-qt/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build desktop-qt/build -j$(nproc)
+          cp desktop-qt/build/sonidex-qt sonidex-qt-linux-amd64
+
+      - name: Upload Qt6 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonidex-qt-linux-amd64
+          path: sonidex-qt-linux-amd64
+
   build-android:
     # The receiver is a native Android app (plain android.widget views, no
     # AppCompat/Kotlin/Gradle), built with the SDK command-line tools only.
@@ -235,9 +258,9 @@ jobs:
 
   release:
     name: Tag and Release
-    needs: [build-desktop, build-android, build-tui, build-znver1]
+    needs: [build-desktop, build-qt, build-android, build-tui, build-znver1]
     # build-znver1 is skipped unless requested; that must not block the release.
-    if: ${{ !cancelled() && needs.build-desktop.result == 'success' && needs.build-android.result == 'success' && needs.build-tui.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.build-znver1.result) }}
+    if: ${{ !cancelled() && needs.build-desktop.result == 'success' && needs.build-qt.result == 'success' && needs.build-android.result == 'success' && needs.build-tui.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.build-znver1.result) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -255,6 +278,7 @@ jobs:
           mkdir -p release-assets
           find dist -type f \( \
             -name 'sonidex-linux-amd64' -o \
+            -name 'sonidex-qt-linux-amd64' -o \
             -name 'sonidex-windows-amd64.exe' -o \
             -name 'sonidex-tui-linux-amd64' -o \
             -name 'sonidex-linux-znver1-amd64' -o \

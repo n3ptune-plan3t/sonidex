@@ -1,10 +1,14 @@
 package com.local.sonidex;
 
+import android.Manifest;
 import android.app.Activity;
-import android.content.SharedPreferences;
-import android.content.res.ColorStateList;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -12,36 +16,28 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
-import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * The whole UI is stock android.widget views built in code: no AppCompat,
- * no Kotlin runtime, no layout inflation. Rendering and theming are the
- * platform's own.
+ * Ultra-lightweight UI built purely with stock android.widget views (no
+ * AppCompat, Kotlin, visualizer, or layout inflation). Audio reception lives
+ * inside ReceiverService so closing this Activity never stops playback.
  */
-public class MainActivity extends Activity {
-    private static final String PREFS = "sonidex";
-    private static final String KEY_PORT = "port";
-    private static final String KEY_VIS = "visualizer";
-    private static final int ON_DARK = 0xFFE8ECF4;
+public class MainActivity extends Activity implements ReceiverService.Listener {
+    private static final int REQ_NOTIF = 1001;
 
     private EditText portEdit;
     private TextView status;
-    private Button button;
-    private Receiver receiver;
+    private Button toggleBtn;
 
-    // visualizer
-    private VisualizerView vis;
-    private Button visBtn;
-    private TextView hint;
-    private LinearLayout controls;
-    private TextView[] tinted;
-    private ColorStateList[] tintedOriginal;
-    private int visMode;
-    private boolean controlsHidden;
+    private LinearLayout mediaCard;
+    private ImageView artView;
+    private TextView trackTitleView;
+    private TextView trackArtistView;
+    private Button playPauseBtn;
 
     private int dp(int v) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
@@ -53,8 +49,7 @@ public class MainActivity extends Activity {
         super.onCreate(state);
         setTitle("Sonidex Receiver");
 
-        final LinearLayout root = new LinearLayout(this);
-        controls = root;
+        LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(dp(24), dp(24), dp(24), dp(24));
 
@@ -67,17 +62,18 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         TextView portLabel = new TextView(this);
-        portLabel.setText("Port:");
+        portLabel.setText("Port (control channel uses port + 1):");
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(24);
+        lp.topMargin = dp(20);
         root.addView(portLabel, lp);
 
         portEdit = new EditText(this);
         portEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
         portEdit.setSingleLine(true);
         portEdit.setFilters(new InputFilter[]{new InputFilter.LengthFilter(5)});
-        portEdit.setText(getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_PORT, "8080"));
+        portEdit.setText(getSharedPreferences(ReceiverService.PREFS, MODE_PRIVATE)
+                .getString(ReceiverService.KEY_PORT, "8080"));
         root.addView(portEdit, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
@@ -85,12 +81,12 @@ public class MainActivity extends Activity {
         status.setText("Ready");
         lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(16);
+        lp.topMargin = dp(12);
         root.addView(status, lp);
 
-        button = new Button(this);
-        button.setText("Start Receiving");
-        button.setOnClickListener(new View.OnClickListener() {
+        toggleBtn = new Button(this);
+        toggleBtn.setText("Start Receiving");
+        toggleBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 toggle();
             }
@@ -98,109 +94,120 @@ public class MainActivity extends Activity {
         lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(8);
-        root.addView(button, lp);
+        root.addView(toggleBtn, lp);
 
-        visMode = getSharedPreferences(PREFS, MODE_PRIVATE).getInt(KEY_VIS, VisualizerView.OFF);
-        if (visMode < 0 || visMode >= VisualizerView.MODES) {
-            visMode = VisualizerView.OFF;
-        }
-        visBtn = new Button(this);
-        visBtn.setOnClickListener(new View.OnClickListener() {
+        // Now Playing artwork + media controls (hidden until metadata arrives)
+        mediaCard = new LinearLayout(this);
+        mediaCard.setOrientation(LinearLayout.VERTICAL);
+        mediaCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        mediaCard.setVisibility(View.GONE);
+        lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(24);
+        root.addView(mediaCard, lp);
+
+        artView = new ImageView(this);
+        artView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        artView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams artLp = new LinearLayout.LayoutParams(dp(180), dp(180));
+        artLp.gravity = Gravity.CENTER_HORIZONTAL;
+        mediaCard.addView(artView, artLp);
+
+        trackTitleView = new TextView(this);
+        trackTitleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17);
+        trackTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        trackTitleView.setGravity(Gravity.CENTER_HORIZONTAL);
+        lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        mediaCard.addView(trackTitleView, lp);
+
+        trackArtistView = new TextView(this);
+        trackArtistView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        trackArtistView.setGravity(Gravity.CENTER_HORIZONTAL);
+        lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(4);
+        mediaCard.addView(trackArtistView, lp);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.CENTER);
+        lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(12);
+        mediaCard.addView(btnRow, lp);
+
+        Button prevBtn = new Button(this);
+        prevBtn.setText("Prev");
+        prevBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                visMode = (visMode + 1) % VisualizerView.MODES;
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(KEY_VIS, visMode).apply();
-                applyVisualizer();
+                ReceiverService.sendMediaCommand(MediaBridge.CMD_PREV);
             }
         });
-        lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
-        root.addView(visBtn, lp);
+        btnRow.addView(prevBtn, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        hint = new TextView(this);
-        hint.setText("Tap an empty area to hide or show these controls.");
-        hint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(8);
-        root.addView(hint, lp);
-
-        // Tapping the empty part of the screen hides the controls so the visual can be seen whole.
-        root.setOnClickListener(new View.OnClickListener() {
+        playPauseBtn = new Button(this);
+        playPauseBtn.setText("Play / Pause");
+        playPauseBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (visMode != VisualizerView.OFF) {
-                    setControlsHidden(!controlsHidden);
+                ReceiverService.sendMediaCommand(MediaBridge.CMD_PLAY_PAUSE);
+            }
+        });
+        btnRow.addView(playPauseBtn, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f));
+
+        Button nextBtn = new Button(this);
+        nextBtn.setText("Next");
+        nextBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                ReceiverService.sendMediaCommand(MediaBridge.CMD_NEXT);
+            }
+        });
+        btnRow.addView(nextBtn, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button batteryBtn = new Button(this);
+        batteryBtn.setText("Battery Settings (Prevent Kill)");
+        batteryBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (RuntimeException ignored) {
                 }
             }
         });
-
-        // Text that has to stay readable on the visualizer's dark backdrop.
-        tinted = new TextView[]{title, portLabel, portEdit, status, hint};
-        tintedOriginal = new ColorStateList[tinted.length];
-        for (int i = 0; i < tinted.length; i++) {
-            tintedOriginal[i] = tinted[i].getTextColors();
-        }
+        lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(24);
+        root.addView(batteryBtn, lp);
 
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
         scroll.addView(root);
-
-        // The visualizer sits behind everything and covers the whole window.
-        vis = new VisualizerView(this);
-        FrameLayout frame = new FrameLayout(this);
-        frame.addView(vis, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        frame.addView(scroll, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-        setContentView(frame);
-        applyVisualizer();
+        setContentView(scroll);
     }
 
-    private void applyVisualizer() {
-        final boolean on = visMode != VisualizerView.OFF;
-        vis.setMode(visMode);
-        visBtn.setText("Visualizer: " + VisualizerView.modeName(visMode));
-        for (int i = 0; i < tinted.length; i++) {
-            if (on) {
-                tinted[i].setTextColor(ON_DARK);
-            } else {
-                tinted[i].setTextColor(tintedOriginal[i]);
-            }
-        }
-        if (!on) {
-            setControlsHidden(false);
-        }
-        hint.setVisibility(on && !controlsHidden ? View.VISIBLE : View.GONE);
+    @Override
+    protected void onStart() {
+        super.onStart();
+        ReceiverService.setListener(this);
     }
 
-    @SuppressWarnings("deprecation") // legacy flags work on every API level this app supports
-    private void setControlsHidden(boolean hide) {
-        controlsHidden = hide;
-        for (int i = 0; i < controls.getChildCount(); i++) {
-            controls.getChildAt(i).setVisibility(hide ? View.INVISIBLE : View.VISIBLE);
-        }
-        hint.setVisibility(visMode != VisualizerView.OFF && !hide ? View.VISIBLE : View.GONE);
-        getWindow().getDecorView().setSystemUiVisibility(hide
-                ? View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                : View.SYSTEM_UI_FLAG_VISIBLE);
-    }
-
-    private void setStatus(final String text) {
-        runOnUiThread(new Runnable() {
-            public void run() {
-                status.setText(text);
-            }
-        });
+    @Override
+    protected void onStop() {
+        ReceiverService.setListener(null);
+        // Drop reference so recycled bitmaps never stay pinned by an inactive ImageView.
+        artView.setImageDrawable(null);
+        super.onStop();
     }
 
     private void toggle() {
-        if (receiver != null) {
-            receiver.stop();
-            receiver = null;
-            status.setText("Receiver stopped.");
-            button.setText("Start Receiving");
+        if (ReceiverService.isRunning()) {
+            Intent stop = new Intent(this, ReceiverService.class)
+                    .setAction(ReceiverService.ACTION_STOP);
+            startService(stop);
             return;
         }
         int port;
@@ -213,53 +220,56 @@ public class MainActivity extends Activity {
             status.setText("Port must be 1-65535.");
             return;
         }
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_PORT, Integer.toString(port)).apply();
+        getSharedPreferences(ReceiverService.PREFS, MODE_PRIVATE)
+                .edit().putString(ReceiverService.KEY_PORT, Integer.toString(port)).apply();
 
-        final Receiver[] self = new Receiver[1];
-        self[0] = new Receiver(port, new Receiver.Callback() {
-            public void status(String text) {
-                if (self[0] == receiver) {
-                    setStatus(text);
-                }
-            }
-
-            public void failed() {
-                runOnUiThread(new Runnable() {
-                    public void run() {
-                        if (self[0] == receiver) {
-                            receiver = null;
-                            button.setText("Start Receiving");
-                        }
-                    }
-                });
-            }
-        });
-        self[0].setAnalyzer(vis.analyzer());
-        receiver = self[0];
-        status.setText("Listening for audio...");
-        button.setText("Stop Receiving");
-        receiver.start();
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        vis.setResumed(true);
-    }
-
-    @Override
-    protected void onPause() {
-        // Screen off, home, another app in front, a dialog... all land here: stop drawing and analysing.
-        vis.setResumed(false);
-        super.onPause();
-    }
-
-    @Override
-    protected void onDestroy() {
-        if (receiver != null) {
-            receiver.stop();
-            receiver = null;
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
         }
-        super.onDestroy();
+
+        Intent start = new Intent(this, ReceiverService.class)
+                .setAction(ReceiverService.ACTION_START)
+                .putExtra(ReceiverService.EXTRA_PORT, port);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(start);
+        } else {
+            startService(start);
+        }
+    }
+
+    public void onStateChanged(boolean running, String statusText) {
+        status.setText(statusText);
+        toggleBtn.setText(running ? "Stop Receiving" : "Start Receiving");
+    }
+
+    public void onMediaChanged(String title, String artist, String album,
+                               boolean playing, Bitmap artwork) {
+        boolean hasMeta = (title != null && !title.isEmpty())
+                || (artist != null && !artist.isEmpty())
+                || (artwork != null && !artwork.isRecycled());
+        if (!hasMeta) {
+            artView.setImageDrawable(null);
+            mediaCard.setVisibility(View.GONE);
+            return;
+        }
+        mediaCard.setVisibility(View.VISIBLE);
+        trackTitleView.setText(title == null ? "" : title);
+        String sub = artist == null ? "" : artist;
+        if (album != null && !album.isEmpty()) {
+            sub = sub.isEmpty() ? album : sub + " — " + album;
+        }
+        trackArtistView.setText(sub);
+        trackArtistView.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
+        playPauseBtn.setText(playing ? "Pause" : "Play");
+
+        if (artwork != null && !artwork.isRecycled()) {
+            artView.setImageBitmap(artwork);
+            artView.setVisibility(View.VISIBLE);
+        } else {
+            artView.setImageDrawable(null);
+            artView.setVisibility(View.GONE);
+        }
     }
 }

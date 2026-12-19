@@ -4,6 +4,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFormat;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.os.Process;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,14 +17,17 @@ import java.util.List;
 
 /**
  * Listens on a TCP port for raw 48 kHz stereo signed-16-bit PCM from the PC
- * streamer and plays it through a low-latency AudioTrack. Same behaviour as
- * the old Go receiver: a 250 ms drop-oldest ring buffer, 10 ms periods, and
- * the audio device paused after ~1 s of silence so the phone can idle.
+ * streamer and plays it through a low-latency AudioTrack.
+ * Uses a fixed 48 KB (250 ms) drop-oldest ring buffer, 10 ms periods, and
+ * pauses the audio device after ~1 s of silence so the phone can idle.
  */
 final class Receiver {
     interface Callback {
         /** May be called from any thread. */
         void status(String text);
+
+        /** Called when audio transitions between actively playing and idle silence. */
+        void audioActive(boolean active);
 
         /** The receiver gave up on its own (not after stop()). */
         void failed();
@@ -38,8 +42,7 @@ final class Receiver {
     private final int port;
     private final Callback callback;
     private volatile boolean stopped;
-    /** Optional: feeds the on-screen visualizer. Only called while it reports enabled. */
-    private volatile Analyzer analyzer;
+    private volatile boolean mutedByFocus;
 
     private final Object lock = new Object();
     private final byte[] ring = new byte[RING_BYTES];
@@ -54,8 +57,8 @@ final class Receiver {
         this.callback = callback;
     }
 
-    void setAnalyzer(Analyzer a) {
-        analyzer = a;
+    void setMutedByFocus(boolean muted) {
+        mutedByFocus = muted;
     }
 
     void start() {
@@ -91,7 +94,7 @@ final class Receiver {
         for (int attempt = 1; !stopped; ) {
             try {
                 listen();
-                return; // only returns normally after stop()
+                return;
             } catch (IOException e) {
                 if (stopped) {
                     return;
@@ -143,6 +146,7 @@ final class Receiver {
                     }
                     conns.add(s);
                 }
+                callback.status("Connected (streaming)");
                 new Thread(new Runnable() {
                     public void run() {
                         read(s);
@@ -178,10 +182,15 @@ final class Receiver {
         } catch (IOException ignored) {
             // peer went away; keep listening for the next connection
         } finally {
+            boolean noneLeft;
             synchronized (this) {
                 conns.remove(s);
+                noneLeft = conns.isEmpty();
             }
             closeQuietly(s);
+            if (noneLeft && !stopped) {
+                callback.status("Listening for audio...");
+            }
         }
     }
 
@@ -204,7 +213,7 @@ final class Receiver {
         }
         synchronized (lock) {
             int overflow = size + n - RING_BYTES;
-            if (overflow > 0) { // drop the oldest audio to bound latency
+            if (overflow > 0) {
                 tail = (tail + overflow) % RING_BYTES;
                 size -= overflow;
             }
@@ -271,6 +280,8 @@ final class Receiver {
     }
 
     private void play() {
+        // Real-time audio thread priority prevents dropouts under low-memory CPU pressure.
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         AudioTrack track;
         try {
             track = newTrack();
@@ -283,30 +294,38 @@ final class Receiver {
         }
         byte[] chunk = new byte[PERIOD_BYTES];
         int empty = 0;
+        boolean active = false;
         while (!stopped) {
             int n = pop(chunk);
-            if (n > 0) {
-                Analyzer an = analyzer;
-                if (an != null && an.enabled) { // a single volatile read when the visualizer is off/hidden
-                    an.feed(chunk, n);
-                }
-            }
-            if (n < PERIOD_BYTES) {
+            if (n > 0 && mutedByFocus) {
+                Arrays.fill(chunk, 0, PERIOD_BYTES, (byte) 0);
+            } else if (n < PERIOD_BYTES) {
                 Arrays.fill(chunk, n, PERIOD_BYTES, (byte) 0);
             }
-            track.write(chunk, 0, PERIOD_BYTES); // blocks: paces the loop at 10 ms
+            track.write(chunk, 0, PERIOD_BYTES);
             if (n > 0) {
                 empty = 0;
+                if (!active) {
+                    active = true;
+                    callback.audioActive(true);
+                }
             } else if (++empty == IDLE_PERIODS) {
                 track.pause();
                 track.flush();
-                waitForData(); // sleep until the PC sends audio again
+                if (active) {
+                    active = false;
+                    callback.audioActive(false);
+                }
+                waitForData();
                 if (stopped) {
                     break;
                 }
                 empty = 0;
                 track.play();
             }
+        }
+        if (active) {
+            callback.audioActive(false);
         }
         try {
             track.stop();

@@ -14,10 +14,11 @@ To be updated soon
 ### Features
 * **Zero Terminal Setup:** GUI-based; automatically discovers connected devices and provisions ADB tunnels behind the scenes.
 * **Lossless PCM:** Raw 48 kHz stereo streaming without compression overhead or fidelity loss.
-* **Native, ultra-light UI on every platform — no GTK, Qt or GPU toolkit:**
+* **Native, ultra-light UI on every platform — no GPU toolkit:**
+  * **Linux (Qt6):** C++17 **Qt6 Widgets** streamer (`desktop-qt/`). Pure CPU-rendered (no QML, QtQuick, OpenGL, or Vulkan), event-driven with zero idle timers, dynamic `libpulse-simple.so.0` loading, and MPRIS2 artwork/media control sync.
+  * **Linux (Go fallback):** pure-Go software-rendered toolkit for Wayland/X11, plus the Bubble Tea TUI.
   * **Windows:** plain Win32 controls (visual styles, per-monitor DPI) plus a GDI patchbay.
-  * **Linux:** a tiny pure-Go software-rendered toolkit that talks **Wayland** (wl_shm + xdg-shell) or **X11** directly; one binary picks the right one at start-up. CPU-only, event-driven, nothing redrawn or woken while idle.
-  * **Android:** stock `android.widget` views in a tiny APK (no AppCompat, Kotlin or Gradle).
+  * **Android:** stock `android.widget` views in a tiny APK (no AppCompat, Kotlin, or Gradle) backed by a `mediaPlayback` foreground service (`MediaSession` + `Notification.MediaStyle`) so playback stays alive in the background on low-RAM phones.
 * **Terminal UI option:** An alternative to the GUI — a [Bubble Tea](https://github.com/charmbracelet/bubbletea)-based TUI streamer for Linux that talks to the same backend, with no GUI toolkit dependency. It opens in its own full-screen terminal window (alternate screen, like vim or htop), adapts to the window size and puts your terminal back as it was when you quit.
 * **Small RAM Footprint:** Efficient Go-based runtime and no UI toolkit runtime on top of it.
 ---
@@ -25,6 +26,7 @@ To be updated soon
 ### Downloads
 Grab the binary for your platform — no local Go toolchain or compiling needed.
 * `sonidex-windows-amd64.exe`: GUI streamer, run on Windows.
+* `sonidex-qt-linux-amd64`: ultra-lightweight Qt6 Widgets streamer for Linux (CPU-only, MPRIS2 media sync).
 * `sonidex-linux-amd64`: GUI streamer for Linux. A single binary for both Wayland and Xorg/XLibre sessions (Wayland is used when `WAYLAND_DISPLAY` is set, otherwise X11).
 * `sonidex-tui-linux-amd64`: terminal streamer for Linux — same streaming backend, no GUI at all.
 * `Sonidex.apk`: receiver (native Android app, Android 6.0+), install on the Android phone.
@@ -63,10 +65,20 @@ Every capture period wakes the audio server, this process and the network stack,
 * The GUIs are event-driven (no render loop), so an idle window costs nothing; the TUI is still the lightest option on battery.
 ---
 
-### Android visualizer (optional)
-The receiver has an optional full-screen visualizer behind the controls: **Cosmos**, **Fireflies** and **Wave** (tap *Visualizer* to cycle, Off by default). It reacts to the audio being played and pulses on beats; the beat/level analysis reads the PCM stream directly, so no extra permission is needed.
-* Runs only while the app is in front and the screen is on; it stops drawing and analysing when the screen turns off or another app is opened, and sleeps entirely while no audio is playing.
-* ~30 fps (~20 fps in Android battery saver). Tap an empty area to hide or show the controls.
+### Android background playback & media controls
+The Android receiver runs inside a `mediaPlayback` foreground service (`ReceiverService`) with `AudioFocus`, `THREAD_PRIORITY_URGENT_AUDIO`, and conditional `WakeLock`/`WifiLock` (held only while audio is actively playing). It stays alive when the app is backgrounded or swiped from Recents, even on low-end phones.
+* **No visualizer:** removed to keep RAM, CPU, and APK size minimal.
+* **Artwork & playback controls:** optional TCP side-channel on `port + 1` (default `8081`, automatically forwarded over ADB by `sonidex-qt`). Receives track metadata (`0x01`), capped 256×256 artwork (`0x02`, decoded as `RGB_565`), and clear-artwork (`0x03`). Sends 1-byte **Play/Pause (`0x10`)**, **Next (`0x11`)**, and **Previous (`0x12`)** commands back from the app, notification shade, lock screen, or headset buttons to the desktop MPRIS2 player.
+* **Battery optimization:** tap **Battery Settings (Prevent Kill)** in the app to exempt Sonidex on aggressive OEM battery savers.
+
+### Building the Qt6 desktop streamer (`desktop-qt/`)
+```bash
+sudo apt install cmake g++ qt6-base-dev
+cmake -S desktop-qt -B desktop-qt/build -DCMAKE_BUILD_TYPE=Release
+cmake --build desktop-qt/build -j$(nproc)
+./desktop-qt/build/sonidex-qt
+```
+Requires `libpulse-simple.so.0` (PulseAudio or PipeWire Pulse shim) at runtime only — no Pulse/ALSA `-dev` headers needed to build.
 ---
 
 ### Credits
