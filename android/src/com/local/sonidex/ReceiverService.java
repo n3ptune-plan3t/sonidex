@@ -420,7 +420,8 @@ public class ReceiverService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
-        b.setSmallIcon(R.mipmap.ic_launcher)
+        int iconRes = getApplicationInfo().icon;
+        b.setSmallIcon(iconRes != 0 ? iconRes : android.R.drawable.ic_media_play)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setContentIntent(contentIntent)
